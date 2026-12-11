@@ -1,0 +1,31 @@
+{
+  "name": "bilibili-transcript-mcp",
+  "version": "1.0.0",
+  "description": "Zero-dependency cross-agent Bilibili subtitle & streaming hardsub MCP server and CLI",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "keywords": [
+    "bilibili",
+    "subtitle",
+    "transcript",
+    "hardsub",
+    "mcp",
+    "model-context-protocol",
+    "ai-agent",
+    "ffmpeg"
+  ],
+  "bin": {
+    "bili-transcript": "./bin/cli.mjs",
+    "bili-transcript-mcp": "./bin/mcp-server.mjs"
+  },
+  "scripts": {
+    "cli": "node ./bin/cli.mjs",
+    "mcp": "node ./bin/mcp-server.mjs",
+    "status": "node ./bin/cli.mjs --status",
+    "test": "node --test test/*.test.mjs",
+    "install-skill": "node ./tools/install-skill.mjs"
+  }
+}
