@@ -15,25 +15,31 @@ const bvid = 'BV1nJ411V7bd'
 
 function setup(t) {
   const dir = mkdtempSync(path.join(tmpdir(), 'bili-release-'))
-  const prev = process.env
-  process.env = { ...prev }
+  const previous = {}
   for (const key of Object.keys(process.env)) {
-    if (key.startsWith('BILIBILI_')) delete process.env[key]
+    if (!key.startsWith('BILIBILI_')) continue
+    previous[key] = process.env[key]
+    delete process.env[key]
   }
   process.env.BILIBILI_CACHE_DIR = path.join(dir, 'cache')
   process.env.BILIBILI_PROFILE_DIR = path.join(dir, 'profile')
   process.env.BILIBILI_OUTPUT_DIR = path.join(dir, 'exports')
   process.env.BILIBILI_COOKIE = 'SESSDATA=fixture-one'
   t.after(() => {
-    process.env = prev
+    for (const key of Object.keys(process.env)) {
+      if (key.startsWith('BILIBILI_')) delete process.env[key]
+    }
+    Object.assign(process.env, previous)
     rmSync(dir, { recursive: true, force: true, maxRetries: 3 })
   })
   return dir
 }
 
 function run(script, args, input) {
-  return spawnSync(process.execPath, [path.join(repo, script), ...args], {
-    input, encoding: 'utf8', timeout: 10000, maxBuffer: 4 * 1024 * 1024,
+  // Child processes cannot inherit the parent's fetch mock. A cache miss must fail offline.
+  const offline = 'data:text/javascript,' + encodeURIComponent("globalThis.fetch = async () => { throw new Error('offline test') }")
+  return spawnSync(process.execPath, ['--import', offline, path.join(repo, script), ...args], {
+    env: { ...process.env }, input, encoding: 'utf8', timeout: 10000, maxBuffer: 4 * 1024 * 1024,
   })
 }
 
@@ -108,7 +114,7 @@ test('MCP denies traversal, outside paths, device names, alternate streams and d
   for (const save_path of ['../keep.txt', path.join(dir, 'outside.txt'), 'link/escape.txt', 'bad.exe', 'CON.txt', 'x:y.txt']) {
     const res = tool({ save_path })
     assert.equal(res.error, true)
-    assert.match(res.doc.diagnostics[0], /MCP/)
+    assert.match(res.doc.diagnostics[0], /MCP/, save_path)
   }
   assert.equal(tool({ output_dir: 'link/escape' }, 'extract_bilibili_hardsub').error, true)
   assert.equal(readFileSync(keep, 'utf8'), 'original')
@@ -122,7 +128,7 @@ test('JSON export through MCP is complete and never overwrites an existing file'
   await fetchBilibiliTranscript({ bvid })
   const save_path = 'nested/result.txt'
   const { doc, error } = tool({ save_path })
-  assert.equal(error, false)
+  assert.equal(error, false, doc.diagnostics?.join(' '))
   assert.equal(doc.saved.path, path.join(process.env.BILIBILI_OUTPUT_DIR, save_path))
   assert.equal(readFileSync(doc.saved.path, 'utf8'), text)
   assert.equal(tool({ save_path }).error, true)
