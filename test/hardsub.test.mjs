@@ -14,12 +14,18 @@ test('ffmpeg renders concurrent sheets and VLM caching respects extraction setti
   skip: !ffmpegBin && 'ffmpeg unavailable', timeout: 60000,
 }, async t => {
   const root = mkdtempSync(path.join(tmpdir(), 'bili-frames-'))
-  const previous = process.env
-  process.env = {
-    ...previous, BILIBILI_CACHE_DIR: path.join(root, 'cache'), BILIBILI_COOKIE: 'SESSDATA=fixture',
+  // Preserve Windows' case-insensitive environment lookup for Path/PATH.
+  const previous = {
+    BILIBILI_CACHE_DIR: process.env.BILIBILI_CACHE_DIR,
+    BILIBILI_COOKIE: process.env.BILIBILI_COOKIE,
   }
+  process.env.BILIBILI_CACHE_DIR = path.join(root, 'cache')
+  process.env.BILIBILI_COOKIE = 'SESSDATA=fixture'
   t.after(() => {
-    process.env = previous
+    for (const [name, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[name]
+      else process.env[name] = value
+    }
     rmSync(root, { recursive: true, force: true, maxRetries: 3 })
   })
 
