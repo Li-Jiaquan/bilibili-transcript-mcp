@@ -1,5 +1,7 @@
 .env
 .env.*
+!.env.example
+*.tgz
 node_modules/
 cache/
 output/

@@ -5,6 +5,7 @@ import {
   cleanUserAgent,
   findBrowserBinary,
   getCdpPort,
+  getCdpOrigin,
   getCdpUrl,
   getProfileDir,
   sanitizeBilibiliUrl,
@@ -79,7 +80,7 @@ export class CdpClient {
       await withTimeout(
         new Promise((resolve, reject) => {
           ws.addEventListener('open', () => resolve(), { once: true })
-          ws.addEventListener('error', () => reject(new Error(`无法连接 CDP WebSocket: ${wsUrl}`)), { once: true })
+          ws.addEventListener('error', () => reject(new Error('无法连接 CDP WebSocket')), { once: true })
         }),
         timeoutMs,
         '连接 CDP',
@@ -288,42 +289,34 @@ export async function withBrowserSession(fn) {
 }
 
 export async function readBilibiliCookies(cdp) {
-  let cookies = []
+  const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' }, undefined, 3_000)
+  let cookies
   try {
-    const res = await cdp.send('Storage.getCookies', {}, undefined, 3_000)
-    if (Array.isArray(res?.cookies)) cookies = res.cookies
-  } catch {
-    let targetId
-    try {
-      const created = await cdp.send('Target.createTarget', { url: 'about:blank' }, undefined, 3_000)
-      targetId = created?.targetId
-      const attached = await cdp.send('Target.attachToTarget', { targetId, flatten: true }, undefined, 3_000)
-      const sid = attached?.sessionId
-      const res = await cdp.send(
-        'Network.getCookies',
-        { urls: ['https://www.bilibili.com', 'https://api.bilibili.com'] },
-        sid,
-        3_000,
-      )
-      if (Array.isArray(res?.cookies)) cookies = res.cookies
-    } finally {
-      if (targetId) {
-        await cdp.send('Target.closeTarget', { targetId }, undefined, 1_500).catch(() => {})
-      }
-    }
+    const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true }, undefined, 3_000)
+    const res = await cdp.send(
+      'Network.getCookies',
+      { urls: ['https://api.bilibili.com/'] },
+      sessionId,
+      3_000,
+    )
+    cookies = Array.isArray(res?.cookies) ? res.cookies : []
+  } finally {
+    await cdp.send('Target.closeTarget', { targetId }, undefined, 1_500).catch(() => {})
   }
 
   const nowSec = Date.now() / 1000
   const byName = new Map()
   for (const c of cookies) {
     const domain = String(c?.domain || '').toLowerCase()
-    if (domain !== 'bilibili.com' && !domain.endsWith('.bilibili.com')) continue
+    if (!['bilibili.com', '.bilibili.com', 'api.bilibili.com', '.api.bilibili.com'].includes(domain)) continue
     if (!c?.name) continue
     if (typeof c.expires === 'number' && c.expires > 0 && c.expires < nowSec) continue
     byName.set(c.name, c.value ?? '')
   }
 
+  // CDP may return the same cookies in a different order after reconnecting.
   const header = Array.from(byName.entries())
+    .sort(([a], [b]) => a.localeCompare(b))
     .map(([k, v]) => `${k}=${v}`)
     .join('; ')
 
@@ -352,10 +345,10 @@ export async function openBilibiliBrowser({ url = 'https://www.bilibili.com/' } 
       return {
         status: 'opened',
         mode: 'reused-cdp',
-        cdpUrl,
+        cdpUrl: getCdpOrigin(),
         profileDir,
-        url: targetUrl,
-        message: `已在运行中的 B 站专用浏览器窗口中打开 ${targetUrl}。请在该窗口登录 B 站后重试抓取字幕。`,
+        url: new URL(targetUrl).origin,
+        message: `已在运行中的 B 站专用浏览器窗口中打开 ${new URL(targetUrl).origin}。请在该窗口登录 B 站后重试抓取字幕。`,
       }
     } finally {
       cdp.close()
@@ -402,11 +395,11 @@ export async function openBilibiliBrowser({ url = 'https://www.bilibili.com/' } 
   return {
     status: 'opened',
     mode: 'launched-visible',
-    cdpUrl,
+    cdpUrl: getCdpOrigin(),
     cdpReady,
     profileDir,
     browserBin,
-    url: targetUrl,
-    message: `已打开 B 站专用浏览器窗口（${targetUrl}，用户数据目录：${profileDir}）。请在该窗口登录 B 站，登录后所有 Agent 都将自动复用此登录态。`,
+    url: new URL(targetUrl).origin,
+    message: `已打开 B 站专用浏览器窗口（${new URL(targetUrl).origin}，用户数据目录：${profileDir}）。请在该窗口登录 B 站，登录后所有 Agent 都将自动复用此登录态。`,
   }
 }

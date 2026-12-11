@@ -5,6 +5,7 @@ import {
   PROBE_PAGE,
   findBrowserBinary,
   findFfmpegBinary,
+  getCdpOrigin,
   getCdpUrl,
   getEnvCookieInfo,
   getProfileDir,
@@ -31,9 +32,10 @@ export async function checkBilibiliStatus({ probe = false } = {}) {
     cookieSource: envCookie.source,
     profileDir,
     profileExists: existsSync(profileDir),
-    cdpUrl,
+    cdpUrl: getCdpOrigin(),
     cdpRunning: Boolean(runningCdp),
-    loggedIn: envCookie.source === 'env' ? envCookie.hasSessData : null,
+    hasSessData: envCookie.hasSessData,
+    loggedIn: null,
     cookieCount: envCookie.cookieCount,
     probeResult: null,
   }
@@ -43,7 +45,7 @@ export async function checkBilibiliStatus({ probe = false } = {}) {
       await withBrowserSession(async (session) => {
         if (session?.cdp) {
           const cookies = await readBilibiliCookies(session.cdp)
-          report.loggedIn = cookies.hasSessData
+          report.hasSessData = cookies.hasSessData
           report.cookieCount = cookies.cookieCount
           report.cookieSource = cookies.hasSessData ? 'cdp' : null
         }
@@ -54,7 +56,8 @@ export async function checkBilibiliStatus({ probe = false } = {}) {
   }
 
   if (probe) {
-    const res = await fetchBilibiliTranscript({ bvid: PROBE_BVID, page: PROBE_PAGE, timeoutMs: 25_000 })
+    const res = await fetchBilibiliTranscript({ bvid: PROBE_BVID, page: PROBE_PAGE, timeoutMs: 25_000, noCache: true })
+    report.loggedIn = res.loggedIn ?? null
     report.probeResult = {
       status: res.status,
       method: res.method,

@@ -1,8 +1,7 @@
-import { createHash } from 'node:crypto'
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
-import { readCache, writeCache } from './cache.mjs'
+import { cacheDigest, readCache, writeCache } from './cache.mjs'
 import { readBilibiliCookies, withBrowserSession } from './cdp-session.mjs'
 import { GRAY_FRAME_BYTES, GRAY_H, GRAY_W, selectSubtitleChangeFrames } from './change-detector.mjs'
 import {
@@ -83,10 +82,7 @@ function selectCompactVideoStreams(playData) {
   return { urls, qualityId }
 }
 
-export async function resolveBilibiliVideoStream({ bvid: rawInput, page: explicitPage, timeoutMs = 15_000 } = {}) {
-  const { bvid, page } = await parseVideoInput(rawInput, explicitPage)
-  const videoUrl = `https://www.bilibili.com/video/${bvid}/${page > 1 ? `?p=${page}` : ''}`
-
+async function getStreamAccess() {
   let cookieInfo = getEnvCookieInfo()
   let userAgent = DEFAULT_UA
 
@@ -99,6 +95,13 @@ export async function resolveBilibiliVideoStream({ bvid: rawInput, page: explici
     }).catch(() => {})
   }
 
+  return { cookieInfo, userAgent }
+}
+
+export async function resolveBilibiliVideoStream({ bvid: rawInput, page: explicitPage, timeoutMs = 15_000 } = {}, access) {
+  const { bvid, page } = await parseVideoInput(rawInput, explicitPage)
+  const videoUrl = `https://www.bilibili.com/video/${bvid}/${page > 1 ? `?p=${page}` : ''}`
+  const { cookieInfo, userAgent } = access ?? await getStreamAccess()
   const fetchOpts = {
     cookieHeader: cookieInfo.header,
     referer: videoUrl,
@@ -134,7 +137,7 @@ export async function resolveBilibiliVideoStream({ bvid: rawInput, page: explici
   const duration = Number(pageObj?.duration ?? vdata?.duration ?? 0) || 0
 
   const navData = navRes.data?.data
-  const loggedIn = Boolean(navData?.isLogin) || cookieInfo.hasSessData
+  const loggedIn = typeof navData?.isLogin === 'boolean' ? navData.isLogin : null
   const imgKey = keyFromWbiUrl(navData?.wbi_img?.img_url)
   const subKey = keyFromWbiUrl(navData?.wbi_img?.sub_url)
 
@@ -204,7 +207,7 @@ function runFfmpeg(ffmpegBin, args, { timeoutMs = 180_000, captureStdout = false
       if (code === 0) {
         resolve({ stderr, stdout: captureStdout ? Buffer.concat(stdoutChunks) : null })
       } else {
-        reject(new Error(`ffmpeg 退出码 ${code}：${stderr.trim().slice(0, 400)}`))
+        reject(new Error(`ffmpeg 退出码 ${code}：${stderr.replace(/https?:\/\/\S+/gi, '[URL]').trim().slice(0, 400)}`))
       }
     })
   })
@@ -237,8 +240,7 @@ async function generateSubtitleSheetsByChange({
 
   const tmpDir = path.join(targetDir, '_tmp_frames')
   const concatFile = path.join(targetDir, 'concat.txt')
-  rmSync(tmpDir, { recursive: true, force: true })
-  mkdirSync(tmpDir, { recursive: true })
+  mkdirSync(tmpDir)
 
   const fontPath = findDrawtextFont()
   const buildFilterComplex = (useDrawtext) => {
@@ -453,9 +455,23 @@ async function generateSubtitleSheetsByChange({
   }
 }
 
-export async function generateSubtitleSheets({
-  bvid,
-  page = 1,
+export async function generateSubtitleSheets(options = {}) {
+  const { outputDir, startSec = 0, endSec } = options
+  if (endSec !== undefined && !(Number(endSec) > Number(startSec))) {
+    throw new Error('结束时间必须大于起始时间。')
+  }
+  const parent = outputDir ? path.resolve(outputDir) : path.join(getCacheDir(), 'hardsub')
+  mkdirSync(parent, { recursive: true, mode: 0o700 })
+  const targetDir = mkdtempSync(path.join(parent, 'sheets-'))
+  try {
+    return await generateInDirectory(options, targetDir)
+  } catch (err) {
+    rmSync(targetDir, { recursive: true, force: true, maxRetries: 3 })
+    throw err
+  }
+}
+
+async function generateInDirectory({
   duration = 0,
   streamUrls,
   userAgent = DEFAULT_UA,
@@ -469,9 +485,8 @@ export async function generateSubtitleSheets({
   stripsPerSheet = 20,
   maxWidth = 960,
   maxSheets = 20,
-  outputDir,
   ffmpegBin = findFfmpegBinary(),
-} = {}) {
+}, targetDir) {
   if (!ffmpegBin) {
     throw new Error('未找到 ffmpeg 可执行文件。')
   }
@@ -487,27 +502,6 @@ export async function generateSubtitleSheets({
   const safeStrips = Math.round(clamp(stripsPerSheet, 4, 32, 20))
   const safeMaxWidth = Math.round(clamp(maxWidth, 320, 1920, 960))
   const safeMaxSheets = Math.round(clamp(maxSheets, 1, 100, 20))
-
-  const runKey = createHash('sha1')
-    .update(
-      `${bvid}_p${page}_${safeMode}_${safeStart}_${endSec ?? 'auto'}_${safeSampleFps}_${safeInterval}_${safeCropBottom}_${safeCropY}_${safeStrips}`,
-    )
-    .digest('hex')
-    .slice(0, 10)
-  const targetDir = outputDir
-    ? path.resolve(outputDir)
-    : path.join(getCacheDir(), 'hardsub', `${bvid}_p${page}_${runKey}`)
-  mkdirSync(targetDir, { recursive: true })
-
-  for (const name of readdirSync(targetDir)) {
-    if (/^sheet_\d+\.jpg$/i.test(name)) {
-      try {
-        unlinkSync(path.join(targetDir, name))
-      } catch {
-        // Ignore cleanup error.
-      }
-    }
-  }
 
   if (safeMode === 'change') {
     return generateSubtitleSheetsByChange({
@@ -566,6 +560,9 @@ export async function generateSubtitleSheets({
 
   for (const streamUrl of streamUrls) {
     const attempt = async (useDrawtext) => {
+      for (const name of readdirSync(targetDir)) {
+        if (/^sheet_\d+\.jpg$/i.test(name)) unlinkSync(path.join(targetDir, name))
+      }
       const args = [
         '-hide_banner',
         '-loglevel',
@@ -715,6 +712,7 @@ async function callVlmForSheet(sheet, vlmConfig, title) {
     try {
       const res = await fetch(endpoint, {
         method: 'POST',
+        redirect: 'error',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${vlmConfig.apiKey}`,
@@ -733,11 +731,13 @@ async function callVlmForSheet(sheet, vlmConfig, title) {
           ],
         }),
         signal: AbortSignal.timeout(60_000),
+      }).catch(() => {
+        throw new Error('视觉接口请求失败，请检查网络和接口配置。')
       })
 
       if (!res.ok) {
-        const bodyText = await res.text().catch(() => '')
-        const err = new Error(`VLM API 返回 HTTP ${res.status}: ${bodyText.slice(0, 200)}`)
+        await res.body?.cancel()
+        const err = new Error(`VLM API 返回 HTTP ${res.status}`)
         if ((res.status === 429 || res.status >= 500) && attempt === 0) {
           lastErr = err
           await new Promise((r) => setTimeout(r, 1_500))
@@ -832,22 +832,22 @@ export async function extractBilibiliHardsub({
   const vlm = getVlmConfig({ baseUrl: vlmBaseUrl, apiKey: vlmApiKey, model: vlmModel })
   const effectiveMode = mode === 'auto' ? (vlm.configured ? 'vlm' : 'sheets') : mode
 
-  // Check VLM cache BEFORE streaming so paginated offset calls never re-run ffmpeg or re-charge VLM API.
-  const vlmCacheKey = createHash('sha1')
-    .update(
-      `${parsed.bvid}_p${parsed.page}_${detectMode}_${startSec}_${endSec ?? 'auto'}_${sampleFps}_${intervalSec}_${cropBottomRatio}_${cropYRatio ?? 'auto'}_${vlm.model}`,
-    )
-    .digest('hex')
-    .slice(0, 16)
+  const access = await getStreamAccess()
+  const vlmCacheKey = cacheDigest({
+    ...parsed, detectMode, startSec, endSec, sampleFps, intervalSec, cropBottomRatio, cropYRatio,
+    stripsPerSheet, maxWidth, maxSheets, keepSheets, outputDir: outputDir && path.resolve(outputDir),
+    model: vlm.model, endpoint: vlm.baseUrl, apiKey: vlm.apiKey,
+    source: access.cookieInfo.source, cookie: access.cookieInfo.header,
+  })
 
   if (effectiveMode === 'vlm' && vlm.configured && !noCache) {
     const cached = readCache('hardsub-vlm', vlmCacheKey)
-    if (cached && cached.status === 'success') {
+    if (cached?.status === 'success' && Array.isArray(cached.sheets) && cached.sheets.every(sheet => existsSync(sheet.path))) {
       return { ...cached, cached: true }
     }
   }
 
-  const streamInfo = await resolveBilibiliVideoStream({ bvid: parsed.bvid, page: parsed.page })
+  const streamInfo = await resolveBilibiliVideoStream(parsed, access)
   const sheetRes = await generateSubtitleSheets({
     bvid: streamInfo.bvid,
     page: streamInfo.page,
@@ -886,19 +886,16 @@ export async function extractBilibiliHardsub({
       }
     }
 
-    const entries = await transcribeSheetsWithVlm({
-      sheets: sheetRes.sheets,
-      vlmConfig: vlm,
-      title: streamInfo.title,
-      intervalSec: sheetRes.intervalSec,
-    })
-
-    if (!keepSheets) {
-      try {
-        rmSync(sheetRes.outputDir, { recursive: true, force: true })
-      } catch {
-        // Ignore cleanup error.
-      }
+    let entries
+    try {
+      entries = await transcribeSheetsWithVlm({
+        sheets: sheetRes.sheets,
+        vlmConfig: vlm,
+        title: streamInfo.title,
+        intervalSec: sheetRes.intervalSec,
+      })
+    } finally {
+      if (!keepSheets) rmSync(sheetRes.outputDir, { recursive: true, force: true, maxRetries: 3 })
     }
 
     const doc = {
@@ -955,6 +952,7 @@ export async function extractBilibiliHardsub({
 }
 
 export function formatHardsubReply(result, { offset = 0, maxChars = DEFAULT_PAGE_CHARS, format = 'text' } = {}) {
+  if (format === 'json') return JSON.stringify(result, null, 2)
   if (result.status === 'success') {
     const base = formatPaginatedReply(result, { offset, maxChars, format })
     if (result.hasMore && result.nextStartSec !== null) {

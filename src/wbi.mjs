@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
-import { DEFAULT_PAGE_CHARS, DEFAULT_UA, getPreferredLanguages } from './config.mjs'
+import { DEFAULT_PAGE_CHARS, DEFAULT_UA, getPreferredLanguages, isSubtitleResponseUrl, isAllowedBilibiliHost } from './config.mjs'
 
 const WBI_MIXIN_KEY_ENC_TAB = [
   46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
@@ -43,20 +43,29 @@ export async function parseVideoInput(rawInput, explicitPage) {
 
   if (/^https?:\/\/(?:b23\.tv|bili2233\.cn)\//i.test(text)) {
     try {
-      const resp = await fetch(text, {
-        method: 'GET',
-        redirect: 'follow',
-        headers: { 'User-Agent': DEFAULT_UA },
-        signal: AbortSignal.timeout(8_000),
-      })
-      if (resp.url) text = resp.url
+      let url = new URL(text)
+      url.protocol = 'https:'
+      for (let hop = 0; hop < 5; hop++) {
+        if (url.protocol !== 'https:' || url.username || url.password || url.port || !isAllowedBilibiliHost(url.hostname)) break
+        text = url.href
+        if (extractBvid(text)) break
+        const resp = await fetch(url, {
+          redirect: 'manual',
+          headers: { 'User-Agent': DEFAULT_UA },
+          signal: AbortSignal.timeout(8_000),
+        })
+        await resp.body?.cancel()
+        const location = resp.headers.get('location')
+        if (!location || resp.status < 300 || resp.status >= 400) break
+        url = new URL(location, url)
+      }
     } catch {
       // Fall through to normal extraction.
     }
   }
 
   const bvid = extractBvid(text)
-  if (!bvid) throw new Error(`未能从输入中解析出有效 BV 号：${rawInput}`)
+  if (!bvid) throw new Error('未能从输入中解析出有效 BV 号。')
 
   let page = 1
   if (Number.isInteger(explicitPage) && explicitPage >= 1) {
@@ -157,6 +166,7 @@ export function renderSrt(entries) {
 }
 
 export function formatPaginatedReply(doc, { offset = 0, maxChars = DEFAULT_PAGE_CHARS, format = 'text' } = {}) {
+  if (format === 'json') return JSON.stringify(doc, null, 2)
   if (doc.status !== 'success') {
     const details = Array.isArray(doc.diagnostics) ? doc.diagnostics.join(' ') : ''
     return `抓取失败（status=${doc.status}）：${details || '未知错误'}`
@@ -167,8 +177,6 @@ export function formatPaginatedReply(doc, { offset = 0, maxChars = DEFAULT_PAGE_
     fullContent = renderMarkdown(doc)
   } else if (format === 'srt') {
     fullContent = renderSrt(doc.entries)
-  } else if (format === 'json') {
-    return JSON.stringify(doc, null, 2)
   } else {
     fullContent = doc.plainText ?? renderPlainText(doc.entries)
   }
@@ -224,7 +232,7 @@ export function saveTranscriptToFile(doc, savePath, format = 'auto') {
   else if (resolvedFormat === 'json') content = JSON.stringify(doc, null, 2)
   else content = doc.plainText ?? renderPlainText(doc.entries)
 
-  writeFileSync(absPath, content, 'utf8')
+  writeFileSync(absPath, content, { encoding: 'utf8', flag: 'wx', mode: 0o600 })
   return { path: absPath, format: resolvedFormat, bytes: Buffer.byteLength(content, 'utf8') }
 }
 
@@ -238,13 +246,21 @@ export async function fetchBiliJson(
     'User-Agent': userAgent,
     Accept: 'application/json, text/plain, */*',
   }
-  if (cookieHeader) headers.Cookie = cookieHeader
+  const api = URL.parse(url)?.origin === 'https://api.bilibili.com'
+  if (!api && !isSubtitleResponseUrl(url)) throw new Error('无效的 B 站字幕地址。')
+  if (api && cookieHeader) headers.Cookie = cookieHeader
 
-  const resp = await fetch(url, {
-    headers,
-    redirect: 'follow',
-    signal: AbortSignal.timeout(Math.max(1_500, timeoutMs)),
-  })
+  let resp
+  try {
+    resp = await fetch(url, {
+      headers,
+      redirect: 'error',
+      signal: AbortSignal.timeout(Math.max(1_500, timeoutMs)),
+    })
+  } catch (err) {
+    if (err.name === 'TimeoutError') throw err
+    throw new Error('B 站接口请求失败，请检查网络和请求配置。')
+  }
 
   let data
   try {

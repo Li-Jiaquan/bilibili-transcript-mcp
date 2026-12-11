@@ -1,8 +1,9 @@
-import { readCache, writeCache } from './cache.mjs'
+import { cacheDigest, readCache, writeCache } from './cache.mjs'
 import { readBilibiliCookies, withBrowserSession } from './cdp-session.mjs'
 import {
   DEFAULT_UA,
   getEnvCookieInfo,
+  getPreferredLanguages,
   isSubtitleResponseUrl,
   normalizeSubtitleUrl,
 } from './config.mjs'
@@ -29,7 +30,7 @@ async function fetchDirectSubtitleUrl({ subtitleUrl, bvid, page, title, userAgen
       status: 'invalid_subtitle_url',
       bvid,
       page,
-      diagnostics: [`不合法的字幕链接域名或路径（仅允许 B 站字幕 CDN）：${normalized}`],
+      diagnostics: ['无效的字幕链接，仅允许 B 站 HTTPS 字幕 CDN。'],
     }
   }
   const res = await fetchBiliJson(normalized, {
@@ -69,7 +70,7 @@ async function fetchDirectSubtitleUrl({ subtitleUrl, bvid, page, title, userAgen
     totalPages: 1,
     title: title || bvid,
     language,
-    loggedIn: true,
+    loggedIn: null,
     entries,
     plainText: renderPlainText(entries),
     diagnostics: ['已通过传入的字幕 URL 直接拉取并解析字幕。'],
@@ -93,7 +94,7 @@ async function runStage1Wbi({ bvid, page, videoUrl, cookieInfo, userAgent, hardD
   ])
 
   const navData = navRes.data?.data
-  const loggedIn = Boolean(navData?.isLogin) || cookieInfo.hasSessData
+  const loggedIn = typeof navData?.isLogin === 'boolean' ? navData.isLogin : null
   mark(`stage1:view=${viewRes.status},nav=${navRes.status},login=${loggedIn}`)
 
   if (viewRes.status === 412 || viewRes.status === 429 || navRes.status === 412 || navRes.status === 429) {
@@ -243,7 +244,7 @@ async function runStage1Wbi({ bvid, page, videoUrl, cookieInfo, userAgent, hardD
         cid,
         title,
         availableLanguages,
-        loggedIn: false,
+        loggedIn,
         diagnostics: [
           '未检测到 B 站登录态或该视频需要登录后查看 AI/CC 字幕。可选方案：(1) 调用 open_bilibili_browser 在本机浏览器登录一次；(2) 设置环境变量 BILIBILI_SESSDATA / BILIBILI_COOKIE；(3) 使用 Agent 内置浏览器获取签名字幕 URL 后通过 subtitle_url 参数传入；(4) 若只需画面硬字幕，可直接调用 extract_bilibili_hardsub（无需登录）。',
         ],
@@ -272,7 +273,7 @@ async function runStage2CdpIntercept({
   bvid,
   page,
   videoUrl,
-  hasSessData,
+  loggedIn,
   userAgent,
   initialTitle,
   initialCid,
@@ -409,7 +410,7 @@ async function runStage2CdpIntercept({
           cid,
           title,
           language: directSubtitlePayload.language,
-          loggedIn: hasSessData,
+          loggedIn,
           entries,
           plainText: renderPlainText(entries),
           diagnostics: ['已通过 CDP 浏览器网络抓包捕获平台字幕。'],
@@ -439,7 +440,7 @@ async function runStage2CdpIntercept({
             title,
             language: chosen.lan || '',
             availableLanguages: tracks.map((t) => t?.lan).filter(Boolean),
-            loggedIn: hasSessData,
+            loggedIn,
             entries,
             plainText: renderPlainText(entries),
             diagnostics: ['已通过 CDP 捕获播放器响应并拉取平台字幕。'],
@@ -448,7 +449,7 @@ async function runStage2CdpIntercept({
       }
     }
 
-    const needLogin = Boolean(playerPayload?.need_login_subtitle) || !hasSessData
+    const needLogin = Boolean(playerPayload?.need_login_subtitle) || !loggedIn
     if (needLogin) {
       return {
         status: 'login_required',
@@ -457,7 +458,7 @@ async function runStage2CdpIntercept({
         totalPages,
         cid,
         title,
-        loggedIn: false,
+        loggedIn,
         diagnostics: ['未检测到 B 站登录态或该视频需要登录后查看 AI/CC 字幕。'],
       }
     }
@@ -469,7 +470,7 @@ async function runStage2CdpIntercept({
       totalPages,
       cid,
       title,
-      loggedIn: hasSessData,
+      loggedIn,
       diagnostics: [
         playerPayload
           ? '该视频没有可用的平台字幕或 AI 字幕。'
@@ -490,24 +491,14 @@ export async function fetchBilibiliTranscript({
   noCache = false,
 } = {}) {
   const { bvid, page } = await parseVideoInput(rawInput, explicitPage)
-  const cacheKey = `${bvid}_p${page}`
-
-  if (!noCache && !subtitleUrl) {
-    const cached = readCache('transcript', cacheKey)
-    if (cached && cached.status === 'success') {
-      return { ...cached, cached: true }
-    }
+  if (subtitleUrl && String(subtitleUrl).trim()) {
+    return fetchDirectSubtitleUrl({ subtitleUrl, bvid, page, userAgent: DEFAULT_UA })
   }
 
-  if (subtitleUrl && String(subtitleUrl).trim()) {
-    const direct = await fetchDirectSubtitleUrl({
-      subtitleUrl: String(subtitleUrl).trim(),
-      bvid,
-      page,
-      userAgent: DEFAULT_UA,
-    })
-    if (direct.status === 'success') writeCache('transcript', cacheKey, direct, TRANSCRIPT_CACHE_TTL_MS)
-    return direct
+  function cacheFor(cookieInfo) {
+    const key = cacheDigest([bvid, page, getPreferredLanguages(), cookieInfo.source, cookieInfo.header])
+    const cached = noCache ? null : readCache('transcript', key)
+    return { key, cached }
   }
 
   const budgetMs = Math.min(Math.max(Number(timeoutMs) || 25_000, 10_000), 60_000)
@@ -520,6 +511,8 @@ export async function fetchBilibiliTranscript({
   // Fast path: if BILIBILI_COOKIE / BILIBILI_SESSDATA is set, skip launching any browser!
   const envCookie = getEnvCookieInfo()
   if (envCookie.source === 'env') {
+    const { key: cacheKey, cached } = cacheFor(envCookie)
+    if (cached?.status === 'success') return { ...cached, cached: true }
     mark(`env-cookie:sess=${envCookie.hasSessData}`)
     const stage1 = await runStage1Wbi({
       bvid,
@@ -548,11 +541,13 @@ export async function fetchBilibiliTranscript({
       try {
         cookieInfo = await readBilibiliCookies(session.cdp)
         mark(`cookies:${cookieInfo.cookieCount},sess=${cookieInfo.hasSessData}`)
-      } catch (err) {
-        mark(`cookies-err:${String(err?.message || err).slice(0, 30)}`)
+      } catch {
+        mark('cookies-unavailable')
       }
     }
 
+    const { key: cacheKey, cached } = cacheFor(cookieInfo)
+    if (cached?.status === 'success') return { ...cached, cached: true }
     let stage1
     try {
       stage1 = await runStage1Wbi({
@@ -566,9 +561,9 @@ export async function fetchBilibiliTranscript({
         mark,
       })
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
+      const msg = err.name === 'TimeoutError' ? '字幕请求超时' : '字幕接口请求失败'
       mark(`stage1-err:${msg.slice(0, 40)}`)
-      stage1 = { done: false, title: bvid, cid: undefined, totalPages: 1, loggedIn: cookieInfo.hasSessData, error: msg }
+      stage1 = { done: false, title: bvid, cid: undefined, totalPages: 1, loggedIn: null, error: msg }
     }
 
     if (stage1.done) {
@@ -586,7 +581,7 @@ export async function fetchBilibiliTranscript({
         bvid,
         page,
         videoUrl,
-        hasSessData: cookieInfo.hasSessData,
+        loggedIn: stage1.loggedIn,
         userAgent,
         initialTitle: stage1.title,
         initialCid: stage1.cid,
@@ -596,7 +591,9 @@ export async function fetchBilibiliTranscript({
         mark,
       })
       const result = { ...stage2, trace }
-      if (result.status === 'success') writeCache('transcript', cacheKey, result, TRANSCRIPT_CACHE_TTL_MS)
+      if (result.status === 'success' && cookieInfo.hasSessData) {
+        writeCache('transcript', cacheKey, result, TRANSCRIPT_CACHE_TTL_MS)
+      }
       return result
     }
 

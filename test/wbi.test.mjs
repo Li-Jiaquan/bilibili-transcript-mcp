@@ -44,7 +44,7 @@ test('pickSubtitleTrack respects language priority', () => {
     { lan: 'ai-zh', subtitle_url: '//aisubtitle.hdslb.com/ai.json' },
     { lan: 'zh-CN', subtitle_url: '//aisubtitle.hdslb.com/zh.json' },
   ]
-  assert.equal(pickSubtitleTrack(tracks)?.lan, 'zh-CN')
+  assert.equal(pickSubtitleTrack(tracks, ['zh-cn', 'ai-zh', 'en'])?.lan, 'zh-CN')
 })
 
 test('extractSubtitleEntries, renderSrt, and formatPaginatedReply work cleanly', () => {

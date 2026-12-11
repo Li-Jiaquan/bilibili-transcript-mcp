@@ -36,6 +36,14 @@ export function getCdpUrl() {
   return raw.replace(/\/+$/, '')
 }
 
+export function getCdpOrigin() {
+  try {
+    return new URL(getCdpUrl()).origin
+  } catch {
+    return null
+  }
+}
+
 export function getCdpPort() {
   try {
     const parsed = new URL(getCdpUrl())
@@ -57,13 +65,13 @@ export function getPreferredLanguages() {
   return parsed.length ? parsed : [...DEFAULT_LANG_PRIORITY]
 }
 
-export function getEnvCookieInfo() {
-  const rawCookie = process.env.BILIBILI_COOKIE?.trim()
+export function getEnvCookieInfo(env = process.env) {
+  const rawCookie = env.BILIBILI_COOKIE?.trim()
   if (rawCookie) {
     const hasSessData = /(?:^|;\s*)SESSDATA=[^;\s]+/i.test(rawCookie)
     return { header: rawCookie, hasSessData, cookieCount: rawCookie.split(';').filter(Boolean).length, source: 'env' }
   }
-  const sessData = process.env.BILIBILI_SESSDATA?.trim()
+  const sessData = env.BILIBILI_SESSDATA?.trim()
   if (sessData) {
     return { header: `SESSDATA=${sessData}`, hasSessData: true, cookieCount: 1, source: 'env' }
   }
@@ -209,12 +217,12 @@ export function sanitizeBilibiliUrl(rawUrl) {
   try {
     parsed = new URL(trimmed)
   } catch {
-    throw new Error(`无效的 B 站网址：${trimmed}`)
+    throw new Error('无效的 B 站网址。')
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error(`仅允许 http/https 协议：${parsed.protocol}`)
   }
-  if (!isAllowedBilibiliHost(parsed.hostname)) {
+  if (parsed.username || parsed.password || parsed.port || !isAllowedBilibiliHost(parsed.hostname)) {
     throw new Error(`为安全起见，仅允许打开 B 站域名（bilibili.com / b23.tv），拒绝打开：${parsed.hostname}`)
   }
   return parsed.href
@@ -223,6 +231,7 @@ export function sanitizeBilibiliUrl(rawUrl) {
 export function isSubtitleResponseUrl(value) {
   try {
     const url = new URL(value)
+    if (url.protocol !== 'https:' || url.username || url.password || url.port) return false
     const host = url.hostname.toLowerCase()
     if (!ALLOWED_SUBTITLE_HOSTS.has(host)) return false
     const pathname = url.pathname.toLowerCase()

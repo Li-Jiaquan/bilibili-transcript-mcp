@@ -1,5 +1,7 @@
 # bilibili-transcript-mcp
 
+[English](README.en.md) · [安全问题报告](SECURITY.md)
+
 零第三方依赖（基于 Node.js 22+ 原生 `fetch` 与 `WebSocket`）的跨 Agent B 站字幕与硬字幕流式提取工具。同时提供 **标准 Stdio MCP Server**、**独立 CLI** 与 **跨 Agent Skill**，开箱即可接入 Antigravity、Codex、Claude Code、Claude Desktop、Cursor 等主流 Agent。
 
 ## 核心特性
@@ -10,11 +12,11 @@
    - 内置 5 分钟本地缓存、`offset`/`max_chars` 分页读取与 `text`/`markdown`/`srt`/`json` 多格式导出。
 
 2. **纯画面硬字幕流式提取（`extract_bilibili_hardsub`）**
-   - **不下载/不保存视频文件、零本地 GPU、无需登录即可用**：直连 B 站 480P/360P 视频流，由 `ffmpeg` 纯 CPU 流式抽帧并裁剪底部字幕区。
-   - **默认字幕变化智能检测（`detect_mode="change"`）**：`2 fps` 流式灰度分析 + 自动剔除静态 UI/水印 + 0.5 秒稳定性门控，自动跳过无字幕片头与重复帧，仅把发生变化的字幕条按每张 20 条纵向拼成带黄色 `[MM:SS]` 时间戳的长图，相比固定间隔抽帧可减少 **60%–80% 图片与 Token 消耗**。
+   - **流式抽帧**：ffmpeg 通过 CPU 解码可访问的视频流，裁剪字幕区域并保存拼图。部分视频需要登录。
+   - **字幕变化检测（默认 `detect_mode="change"`）**：默认每秒分析 2 帧，过滤静态图标和重复画面，每张拼图最多 20 条。可通过 `sampledFrames`、`keptFrames` 和 `reductionPercent` 查看本次采样与筛选结果。时间戳绘制需要字体及 ffmpeg 的 drawtext 支持。
    - **双模式识字**：
      - **零 API Key 模式（默认 `sheets`）**：返回拼图路径，由当前多模态 Agent 直接读图识字。
-     - **云端 VLM 自动模式（`vlm`）**：配置 `BILIBILI_VLM_API_KEY` 后，后台自动调用任意 OpenAI 兼容视觉接口输出去重后的纯文本/Markdown/SRT（支持 15 分钟本地缓存，分页翻页不重复扣费）。
+     - **云端 VLM 自动模式（`vlm`）**：配置 `BILIBILI_VLM_API_KEY` 后，后台自动调用任意 OpenAI 兼容视觉接口输出去重后的纯文本/Markdown/SRT（15 分钟内命中缓存可复用结果）。
 
 3. **专用浏览器登录助手（`open_bilibili_browser`）**
    - 一键打开带持久化目录的本机 Chrome/Edge/Chromium/Brave 窗口登录 B 站（内置域名白名单校验，仅允许 B 站域名）；登录一次后所有 Agent 自动共享登录态。
@@ -26,10 +28,10 @@
 
 - **Node.js >= 22.0.0**（零 `npm install`，无需安装任何第三方依赖包）
 - **可选 · `ffmpeg`**（仅在使用 `--hardsub` / `extract_bilibili_hardsub` 提取画面硬字幕时需要）：
-  - Windows：`winget install Gyan.FFmpeg` 或使用 `uv run --with imageio-ffmpeg` 导出至 `%USERPROFILE%\.local\bin\ffmpeg.exe`
+  - Windows：`winget install Gyan.FFmpeg`
   - macOS：`brew install ffmpeg`
   - Linux：`sudo apt install ffmpeg` / `sudo pacman -S ffmpeg`
-- **可选 · Chrome / Edge / Chromium / Brave**（仅当需要通过 `open_bilibili_browser` 获取需要登录的 B 站 AI 字幕时使用；若已配置 `BILIBILI_SESSDATA` 则无需浏览器）
+- **可选 · Chrome / Edge / Chromium / Brave**。未配置 Cookie 时，程序会尝试连接本机 CDP 或启动无头浏览器读取 B 站登录态。
 
 ## 快速接入 MCP
 
@@ -67,17 +69,20 @@ npm run install-skill
 node ./tools/install-skill.mjs --claude
 ```
 
+可用 `node tools/install-skill.mjs --target <空目录>` 指定目标。安装器遇到非空目录或符号链接会退出。升级时请先安装到新目录，核对旧版的本地修改后再切换。
+
 ## CLI 使用示例
 
 ```bash
-# 检查运行环境与登录态
+# 检查环境，使用 --probe 验证实际登录状态
 npm run status
+node ./bin/cli.mjs --status --probe
 
-# 提取平台字幕（支持 BV 号、完整链接、?p= 分P、b23.tv 短链）
+# 提取平台字幕（示例分 P 可能需要登录，返回 login_required 时可先运行 --open-login）
 node ./bin/cli.mjs "https://www.bilibili.com/video/BV1nJ411V7bd/?p=103" --max-chars 0 --format markdown
 
 # 无平台字幕时：流式提取画面硬字幕（默认字幕变化检测，不下载视频、零 GPU）
-node ./bin/cli.mjs "https://www.bilibili.com/video/BV1G3TDzYEEq/" --hardsub --start 0 --end 300 --json
+node ./bin/cli.mjs "https://www.bilibili.com/video/BV1G3TDzYEEq/" --hardsub --mode sheets --start 0 --end 300 --json
 
 # 打开专用浏览器登录 B 站（登录一次全 Agent 共享）
 node ./bin/cli.mjs --open-login
@@ -85,7 +90,7 @@ node ./bin/cli.mjs --open-login
 
 ## 可选环境变量
 
-参考 [`.env.example`](./.env.example)。如需启用后台云端视觉自动识字，配置以下 3 个环境变量即可（支持智谱 GLM-4V-Flash、硅基流动、通义千问 VL、Gemini OpenAI 兼容接口等）：
+参考 [`.env.example`](./.env.example)。可在启动进程中设置环境变量，也可以复制为 `.env`、取消所需行的注释并运行 `node --env-file=.env ./bin/cli.mjs --status`。如需启用后台云端视觉自动识字，配置以下 3 个环境变量即可（支持智谱 GLM-4V-Flash、硅基流动、通义千问 VL、Gemini OpenAI 兼容接口等）：
 
 ```bash
 BILIBILI_VLM_BASE_URL=https://open.bigmodel.cn/api/paas/v4
@@ -93,11 +98,21 @@ BILIBILI_VLM_API_KEY=your_api_key
 BILIBILI_VLM_MODEL=glm-4v-flash
 ```
 
+## 数据存储与隐私
+
+- **登录态**：`BILIBILI_COOKIE` 优先于 `BILIBILI_SESSDATA`。`--status` 的 `hasSessData` 表示检测到会话 Cookie。使用 `--probe` 发起实时请求，`loggedIn` 为 `null` 表示尚未确认。浏览器优先连接 `BILIBILI_CDP_URL`（默认 `http://127.0.0.1:9222`）。启动浏览器时依次使用 `BILIBILI_PROFILE_DIR`、已存在的 `~/.chrome-cdp` 或 `~/.bilibili-transcript/browser-profile`。如需清除登录态，请在对应浏览器中退出账号。
+- **导出**：MCP 的 `save_path` 和自定义 `output_dir` 限于 `BILIBILI_OUTPUT_DIR`，默认目录为 `~/.bilibili-transcript/output`。例如 `save_path: "course/p1.srt"`。仅支持新建 txt、md、srt、json 文件。CLI 的 `--save` 可以直接传本地路径，遇到同名文件会报错。每次抽帧都会在指定父目录下新建独立子目录。
+- **缓存**：默认位于 `~/.cache/bili-transcript`，可设置 `BILIBILI_CACHE_DIR`。平台字幕、云端识字和默认拼图分别存放在 `transcript/`、`hardsub-vlm/` 和 `hardsub/`。缓存过期后文件可能仍占用磁盘，停止服务后可按需清理对应文件和拼图目录。签名链接直接获取的字幕跳过平台缓存。
+- **云端识字**：配置 API Key 后，`auto` 模式会向所配置的视觉服务发送拼图、时间信息及视频标题，可能产生费用。仅需本地拼图时请显式选择 `--mode sheets`。随后交给 Agent 读图时，数据处理遵循该 Agent 的配置。
+- **JSON**：`--json` 或 `format: "json"` 返回完整对象，保存信息在 `saved` 字段中，下一段起点在 `nextStartSec` 中。文本分页使用 `offset` 和 `max_chars`。
+
 ## 运行测试
 
 ```bash
 npm test
 ```
+
+测试使用模拟接口和临时目录。检测到 ffmpeg 时还会运行本地视频流集成测试。
 
 ## 目录结构
 
@@ -108,6 +123,7 @@ npm test
 ├── src/
 │   ├── config.mjs          # 跨平台路径探测、环境变量与安全域名校验
 │   ├── wbi.mjs             # WBI 签名、输入解析、字幕格式化与分页
+│   ├── output.mjs          # MCP 导出目录和文件名校验
 │   ├── cache.mjs           # 内存 + 磁盘 TTL 缓存
 │   ├── cdp-session.mjs     # 互斥串行化的持久化浏览器 CDP 会话管理
 │   ├── transcript.mjs      # 平台字幕抓取（直连 URL / WBI / CDP 抓包）

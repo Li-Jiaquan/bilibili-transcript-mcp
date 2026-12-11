@@ -4,6 +4,16 @@
   "description": "Zero-dependency cross-agent Bilibili subtitle & streaming hardsub MCP server and CLI",
   "license": "MIT",
   "type": "module",
+  "files": [
+    "bin/*.mjs",
+    "src/*.mjs",
+    "tools/install-skill.mjs",
+    "test/*.test.mjs",
+    "SKILL.md",
+    "README.en.md",
+    "SECURITY.md",
+    ".env.example"
+  ],
   "engines": {
     "node": ">=22.0.0"
   },
@@ -25,7 +35,7 @@
     "cli": "node ./bin/cli.mjs",
     "mcp": "node ./bin/mcp-server.mjs",
     "status": "node ./bin/cli.mjs --status",
-    "test": "node --test test/*.test.mjs",
+    "test": "node --test",
     "install-skill": "node ./tools/install-skill.mjs"
   }
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { pathToFileURL } from 'node:url'
+import { realpathSync } from 'node:fs'
 import { openBilibiliBrowser } from '../src/cdp-session.mjs'
 import { DEFAULT_PAGE_CHARS } from '../src/config.mjs'
 import { extractBilibiliHardsub, formatHardsubReply } from '../src/hardsub.mjs'
@@ -19,7 +19,7 @@ const HELP = `用法:
   --offset N           分页起始字符偏移量（默认 0）
   --max-chars N        分页返回最大字符数（默认 ${DEFAULT_PAGE_CHARS}；传 0 返回全文）
   --format FMT         输出格式：text | markdown | srt | json（默认 text）
-  --save PATH          将完整字幕写入指定路径（按后缀自动选择格式）
+  --save PATH          新建完整字幕文件（按后缀选择格式，已有文件会报错）
   --no-cache           忽略本地缓存，强制重新抓取
   --json               以结构化 JSON 输出完整结果
   --open-login [URL]   打开持久化专用浏览器窗口登录 B 站
@@ -39,7 +39,7 @@ const HELP = `用法:
   --crop-y N           裁剪起点纵坐标占比（0 为顶部，默认贴底）
   --strips N           每张拼图纵向条数（默认 20）
   --max-sheets N       单次最多生成拼图张数（默认 20）
-  --out-dir DIR        指定拼图输出目录
+  --out-dir DIR        指定拼图父目录（每次创建独立子目录）
 
 环境变量:
   BILIBILI_SESSDATA        B 站 SESSDATA Cookie（可选，免浏览器登录）
@@ -164,6 +164,9 @@ export function parseArgs(argv) {
       throw new Error(`未知参数：${arg}`)
     }
   }
+  if (!['auto', 'sheets', 'vlm'].includes(opts.mode)) throw new Error('无效的 --mode')
+  if (!['change', 'fixed'].includes(opts.detectMode)) throw new Error('无效的 --detect')
+  if (!['text', 'markdown', 'json', 'srt'].includes(opts.format)) throw new Error('无效的 --format')
   return opts
 }
 
@@ -171,23 +174,24 @@ async function main() {
   const opts = parseArgs(process.argv.slice(2))
   if (opts.help || (!opts.status && !opts.openLogin && !opts.input)) {
     console.log(HELP)
-    process.exit(opts.help ? 0 : 1)
+    return opts.help ? 0 : 1
   }
 
   if (opts.openLogin) {
     const res = await openBilibiliBrowser({ url: opts.loginUrl })
     console.log(opts.json ? JSON.stringify(res, null, 2) : res.message)
-    process.exit(res.status === 'opened' ? 0 : 1)
+    return res.status === 'opened' ? 0 : 1
   }
 
   if (opts.status) {
     const res = await checkBilibiliStatus({ probe: opts.probe })
     console.log(JSON.stringify(res, null, 2))
-    process.exit(0)
+    return 0
   }
 
+  let result
   if (opts.hardsub) {
-    const result = await extractBilibiliHardsub({
+    result = await extractBilibiliHardsub({
       bvid: opts.input,
       page: opts.page,
       mode: opts.mode,
@@ -203,61 +207,42 @@ async function main() {
       outputDir: opts.outDir,
       noCache: opts.noCache,
     })
-
-    if (result.status === 'success' && opts.savePath) {
-      const saved = saveTranscriptToFile(result, opts.savePath)
-      if (!opts.json) {
-        console.error(`[已保存] ${saved.path} (${saved.format}, ${saved.bytes} bytes)`)
-      } else {
-        result.saved = saved
-      }
-    }
-
-    const ok = result.status === 'success' || result.status === 'sheets_ready'
-    if (opts.json || opts.format === 'json') {
-      console.log(JSON.stringify(result, null, 2))
-      process.exit(ok ? 0 : 1)
-    }
-
-    const effectiveMax = opts.maxChars === 0 ? Number.MAX_SAFE_INTEGER : opts.maxChars
-    console.log(formatHardsubReply(result, { offset: opts.offset, maxChars: effectiveMax, format: opts.format }))
-    process.exit(ok ? 0 : 1)
+  } else {
+    result = await fetchBilibiliTranscript({
+      bvid: opts.input,
+      page: opts.page,
+      subtitleUrl: opts.subtitleUrl,
+      noCache: opts.noCache,
+    })
   }
 
-  const doc = await fetchBilibiliTranscript({
-    bvid: opts.input,
-    page: opts.page,
-    subtitleUrl: opts.subtitleUrl,
-    noCache: opts.noCache,
-  })
-
-  if (doc.status === 'success' && opts.savePath) {
-    const saved = saveTranscriptToFile(doc, opts.savePath)
-    if (!opts.json) {
-      console.error(`[已保存] ${saved.path} (${saved.format}, ${saved.bytes} bytes)`)
-    } else {
-      doc.saved = saved
-    }
+  const format = opts.json ? 'json' : opts.format
+  if (result.status === 'success' && opts.savePath) {
+    const saved = saveTranscriptToFile(result, opts.savePath)
+    if (format === 'json') result = { ...result, saved }
+    else console.error(`[已保存] ${saved.path} (${saved.format}, ${saved.bytes} bytes)`)
   }
 
-  if (opts.json || opts.format === 'json') {
-    console.log(JSON.stringify(doc, null, 2))
-    process.exit(doc.status === 'success' ? 0 : 1)
-  }
-
-  const effectiveMax = opts.maxChars === 0 ? Number.MAX_SAFE_INTEGER : opts.maxChars
-  const out = formatPaginatedReply(doc, {
+  const render = opts.hardsub ? formatHardsubReply : formatPaginatedReply
+  console.log(render(result, {
     offset: opts.offset,
-    maxChars: effectiveMax,
-    format: opts.format,
-  })
-  console.log(out)
-  process.exit(doc.status === 'success' ? 0 : 1)
+    maxChars: opts.maxChars === 0 ? Number.MAX_SAFE_INTEGER : opts.maxChars,
+    format,
+  }))
+  return result.status === 'success' || result.status === 'sheets_ready' ? 0 : 1
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  main().catch((err) => {
-    console.error(err instanceof Error ? err.message : String(err))
-    process.exit(1)
-  })
+if (process.argv[1] && import.meta.filename === realpathSync(process.argv[1])) {
+  try {
+    process.exitCode = await main()
+  } catch (err) {
+    const args = process.argv.slice(2)
+    const formatIndex = args.indexOf('--format')
+    if (args.includes('--json') || (formatIndex >= 0 && args[formatIndex + 1]?.toLowerCase() === 'json')) {
+      console.log(JSON.stringify({ status: 'error', diagnostics: [err.message] }))
+    } else {
+      console.error(err.message)
+    }
+    process.exitCode = 1
+  }
 }

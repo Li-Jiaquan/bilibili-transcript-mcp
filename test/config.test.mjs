@@ -20,17 +20,12 @@ test('isSubtitleResponseUrl and normalizeSubtitleUrl validate CDN hosts', () => 
 })
 
 test('getEnvCookieInfo and getVlmConfig read overrides and env cleanly', () => {
-  const prev = process.env.BILIBILI_SESSDATA
-  process.env.BILIBILI_SESSDATA = 'abc123'
-  try {
-    const info = getEnvCookieInfo()
-    assert.equal(info.source, 'env')
-    assert.equal(info.hasSessData, true)
-    assert.equal(info.header, 'SESSDATA=abc123')
-  } finally {
-    if (prev === undefined) delete process.env.BILIBILI_SESSDATA
-    else process.env.BILIBILI_SESSDATA = prev
-  }
+  const env = { BILIBILI_SESSDATA: 'abc123' }
+  const info = getEnvCookieInfo(env)
+  assert.equal(info.source, 'env')
+  assert.equal(info.hasSessData, true)
+  assert.equal(info.header, 'SESSDATA=abc123')
+  assert.equal(getEnvCookieInfo({ ...env, BILIBILI_COOKIE: 'test=value' }).header, 'test=value')
 
   const vlm = getVlmConfig({ apiKey: 'test-key', baseUrl: 'https://api.example.com/v1/', model: 'test-vlm' })
   assert.equal(vlm.configured, true)

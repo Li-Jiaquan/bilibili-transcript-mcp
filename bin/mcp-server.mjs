@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import readline from 'node:readline'
+import { resolveMcpOutput } from '../src/output.mjs'
 import { openBilibiliBrowser } from '../src/cdp-session.mjs'
 import { DEFAULT_PAGE_CHARS } from '../src/config.mjs'
 import { extractBilibiliHardsub, formatHardsubReply } from '../src/hardsub.mjs'
@@ -55,7 +56,7 @@ const TOOLS = [
         },
         save_path: {
           type: 'string',
-          description: '可选：将完整字幕同步保存到指定本地文件路径（根据后缀自动选择 txt/md/srt/json 格式）。',
+          description: '可选：在 BILIBILI_OUTPUT_DIR 下新建 .txt/.md/.srt/.json 文件，默认目录 ~/.bilibili-transcript/output。',
         },
         no_cache: {
           type: 'boolean',
@@ -147,7 +148,7 @@ const TOOLS = [
         },
         output_dir: {
           type: 'string',
-          description: '可选：自定义拼图输出目录。',
+          description: '可选：在 BILIBILI_OUTPUT_DIR 下指定拼图父目录，默认使用缓存目录。',
         },
         format: {
           type: 'string',
@@ -169,7 +170,7 @@ const TOOLS = [
         },
         save_path: {
           type: 'string',
-          description: '可选（vlm 模式）：将识别出的完整字幕保存到本地文件。',
+          description: '可选（vlm 模式）：在 BILIBILI_OUTPUT_DIR 下新建 .txt/.md/.srt/.json 文件。',
         },
         no_cache: {
           type: 'boolean',
@@ -226,8 +227,22 @@ function sendError(id, code, message, data) {
   send({ jsonrpc: '2.0', id, error: err })
 }
 
+function validateToolArgs(name, args) {
+  const { properties } = TOOLS.find(tool => tool.name === name).inputSchema
+  for (const [key, rule] of Object.entries(properties)) {
+    const value = args[key]
+    if (value === undefined) continue
+    const validType = rule.type === 'integer' ? Number.isSafeInteger(value) : typeof value === rule.type
+    if (!validType || (rule.enum && !rule.enum.includes(value)) ||
+        (typeof value === 'number' && (!Number.isFinite(value) || value < rule.minimum || value > rule.maximum))) {
+      throw new Error(`无效的工具参数 ${key}。`)
+    }
+  }
+}
+
 async function handleToolCall(name, args = {}) {
   if (name === 'open_bilibili_browser') {
+    validateToolArgs(name, args)
     const res = await openBilibiliBrowser({
       url: typeof args.url === 'string' ? args.url : undefined,
     })
@@ -238,6 +253,7 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === 'check_bilibili_status') {
+    validateToolArgs(name, args)
     const res = await checkBilibiliStatus({ probe: args.probe === true })
     return {
       content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
@@ -245,86 +261,54 @@ async function handleToolCall(name, args = {}) {
     }
   }
 
-  if (name === 'fetch_bilibili_transcript') {
-    const bvid = typeof args.bvid === 'string' ? args.bvid.trim() : ''
-    if (!bvid) {
-      return {
-        content: [{ type: 'text', text: '抓取失败：缺少必填参数 bvid。' }],
-        isError: true,
-      }
+  const hardsub = name === 'extract_bilibili_hardsub'
+  if (!hardsub && name !== 'fetch_bilibili_transcript') {
+    throw Object.assign(new Error('未知工具'), { rpcCode: -32601 })
+  }
+  const format = ['text', 'markdown', 'srt', 'json'].includes(args.format) ? args.format : 'text'
+  let result
+  try {
+    validateToolArgs(name, args)
+    const bvid = args.bvid?.trim()
+    if (!bvid) throw new Error('缺少必填参数 bvid。')
+    resolveMcpOutput(args.save_path)
+    const options = { bvid, page: args.page, noCache: args.no_cache }
+    if (hardsub) {
+      result = await extractBilibiliHardsub({
+        ...options,
+        mode: args.mode,
+        detectMode: args.detect_mode,
+        sampleFps: args.sample_fps,
+        startSec: args.start_sec,
+        endSec: args.end_sec,
+        intervalSec: args.interval_sec,
+        cropBottomRatio: args.crop_bottom_ratio,
+        cropYRatio: args.crop_y_ratio,
+        stripsPerSheet: args.strips_per_sheet,
+        maxSheets: args.max_sheets,
+        outputDir: resolveMcpOutput(args.output_dir, { directory: true, create: true }),
+      })
+    } else {
+      result = await fetchBilibiliTranscript({ ...options, subtitleUrl: args.subtitle_url })
     }
-    const page = Number.isInteger(args.page) && args.page >= 1 ? args.page : undefined
-    const subtitleUrl = typeof args.subtitle_url === 'string' && args.subtitle_url.trim() ? args.subtitle_url.trim() : undefined
-    const offset = Number.isInteger(args.offset) && args.offset >= 0 ? args.offset : 0
-    const maxChars = Number.isInteger(args.max_chars) && args.max_chars >= 1 ? args.max_chars : DEFAULT_PAGE_CHARS
-    const format = ['text', 'markdown', 'srt', 'json'].includes(args.format) ? args.format : 'text'
-    const noCache = args.no_cache === true
-
-    const doc = await fetchBilibiliTranscript({ bvid, page, subtitleUrl, noCache })
-    if (doc.status !== 'success') {
-      const text = formatPaginatedReply(doc)
-      return {
-        content: [{ type: 'text', text }],
-        isError: true,
-      }
+    if (result.status === 'success' && args.save_path) {
+      const target = resolveMcpOutput(args.save_path, { create: true })
+      result = { ...result, saved: saveTranscriptToFile(result, target) }
     }
-
-    let savedNote = ''
-    if (typeof args.save_path === 'string' && args.save_path.trim()) {
-      const saved = saveTranscriptToFile(doc, args.save_path.trim())
-      savedNote = `\n\n[已保存完整字幕至 ${saved.path}（格式：${saved.format}，${saved.bytes} 字节）]`
-    }
-
-    const text = formatPaginatedReply(doc, { offset, maxChars, format }) + savedNote
-    return {
-      content: [{ type: 'text', text }],
-      isError: false,
-    }
+  } catch (err) {
+    result = { status: 'tool_error', diagnostics: [err.message] }
   }
 
-  if (name === 'extract_bilibili_hardsub') {
-    const bvid = typeof args.bvid === 'string' ? args.bvid.trim() : ''
-    if (!bvid) {
-      return {
-        content: [{ type: 'text', text: '硬字幕提取失败：缺少必填参数 bvid。' }],
-        isError: true,
-      }
-    }
-    const result = await extractBilibiliHardsub({
-      bvid,
-      page: Number.isInteger(args.page) && args.page >= 1 ? args.page : undefined,
-      mode: ['auto', 'sheets', 'vlm'].includes(args.mode) ? args.mode : 'auto',
-      detectMode: ['change', 'fixed'].includes(args.detect_mode) ? args.detect_mode : 'change',
-      sampleFps: typeof args.sample_fps === 'number' ? args.sample_fps : 2,
-      startSec: typeof args.start_sec === 'number' ? args.start_sec : 0,
-      endSec: typeof args.end_sec === 'number' ? args.end_sec : undefined,
-      intervalSec: typeof args.interval_sec === 'number' ? args.interval_sec : 2,
-      cropBottomRatio: typeof args.crop_bottom_ratio === 'number' ? args.crop_bottom_ratio : 0.24,
-      cropYRatio: typeof args.crop_y_ratio === 'number' ? args.crop_y_ratio : undefined,
-      stripsPerSheet: Number.isInteger(args.strips_per_sheet) ? args.strips_per_sheet : 20,
-      maxSheets: Number.isInteger(args.max_sheets) ? args.max_sheets : 20,
-      outputDir: typeof args.output_dir === 'string' && args.output_dir.trim() ? args.output_dir.trim() : undefined,
-      noCache: args.no_cache === true,
-    })
-
-    let savedNote = ''
-    if (result.status === 'success' && typeof args.save_path === 'string' && args.save_path.trim()) {
-      const saved = saveTranscriptToFile(result, args.save_path.trim())
-      savedNote = `\n\n[已保存完整硬字幕至 ${saved.path}（格式：${saved.format}，${saved.bytes} 字节）]`
-    }
-
-    const format = ['text', 'markdown', 'srt', 'json'].includes(args.format) ? args.format : 'text'
-    const offset = Number.isInteger(args.offset) && args.offset >= 0 ? args.offset : 0
-    const maxChars = Number.isInteger(args.max_chars) && args.max_chars >= 1 ? args.max_chars : DEFAULT_PAGE_CHARS
-    const text = formatHardsubReply(result, { offset, maxChars, format }) + savedNote
-    const ok = result.status === 'success' || result.status === 'sheets_ready'
-    return {
-      content: [{ type: 'text', text }],
-      isError: !ok,
-    }
+  const render = hardsub ? formatHardsubReply : formatPaginatedReply
+  let text = render(result, { offset: args.offset, maxChars: args.max_chars, format })
+  if (result.saved && format !== 'json') {
+    const { path, format: savedFormat, bytes } = result.saved
+    text += '\n\n[已保存完整字幕至 ' + path + '（格式：' + savedFormat + '，' + bytes + ' 字节）]'
   }
-
-  throw Object.assign(new Error(`未知工具：${name}`), { rpcCode: -32601 })
+  return {
+    content: [{ type: 'text', text }],
+    isError: result.status !== 'success' && result.status !== 'sheets_ready',
+  }
 }
 
 async function handleMessage(msg) {
@@ -361,6 +345,7 @@ async function handleMessage(msg) {
     }
 
     if (method === 'tools/call') {
+      if (isNotification) return
       const toolName = params?.name
       const toolArgs = params?.arguments && typeof params.arguments === 'object' ? params.arguments : {}
       const result = await handleToolCall(toolName, toolArgs)
@@ -380,15 +365,6 @@ async function handleMessage(msg) {
   }
 }
 
-let inFlight = 0
-let stdinEnded = false
-
-function maybeExit() {
-  if (stdinEnded && inFlight === 0) {
-    process.exit(0)
-  }
-}
-
 const rl = readline.createInterface({
   input: process.stdin,
   crlfDelay: Infinity,
@@ -400,18 +376,9 @@ rl.on('line', (line) => {
   let parsed
   try {
     parsed = JSON.parse(trimmed)
-  } catch (err) {
-    sendError(null, -32700, `Parse error: ${err instanceof Error ? err.message : String(err)}`)
+  } catch {
+    sendError(null, -32700, 'Parse error')
     return
   }
-  inFlight++
-  void handleMessage(parsed).finally(() => {
-    inFlight--
-    maybeExit()
-  })
-})
-
-rl.on('close', () => {
-  stdinEnded = true
-  maybeExit()
+  void handleMessage(parsed)
 })
